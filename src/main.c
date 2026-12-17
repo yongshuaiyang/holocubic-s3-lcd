@@ -1,8 +1,11 @@
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "driver/gpio.h"
+#include "driver/i2s_std.h"
 #include "driver/spi_master.h"
 #include "esp_attr.h"
 #include "esp_err.h"
@@ -14,7 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-enum { WIDTH = 240, HEIGHT = 240, ROWS = 10 };
+enum { WIDTH = 240, HEIGHT = 240, ROWS = 40 };
 static esp_lcd_panel_io_handle_t io;
 static esp_lcd_panel_handle_t panel;
 static DMA_ATTR uint8_t pixels[WIDTH * ROWS * 2];  // RGB565 每个像素 2 字节
@@ -66,14 +69,14 @@ static void lcd_fill_rect(int x, int y, int w, int h, uint16_t color)
     assert(x >= 0 && w > 0 && w <= WIDTH - x);
     assert(y >= 0 && h > 0 && h <= HEIGHT - y);
 
-    // 整个矩形颜色相同，只准备一条最多 10 行的像素数据。
+    // 整个矩形颜色相同，只准备一条最多 ROWS 行的像素数据。
     int buffer_rows = h < ROWS ? h : ROWS;
     for (int i = 0; i < w * buffer_rows; ++i) {
         pixels[2 * i] = color >> 8;
         pixels[2 * i + 1] = color & 0xFF;
     }
 
-    // 右、下边界不计入绘制区域。最后一条可能不足 10 行。
+    // 右、下边界不计入绘制区域。最后一条可能不足 ROWS 行。
     for (int row = 0; row < h; row += ROWS) {
         int lines = h - row < ROWS ? h - row : ROWS;
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(
@@ -83,14 +86,8 @@ static void lcd_fill_rect(int x, int y, int w, int h, uint16_t color)
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io, -1, NULL, 0));
 }
 
-void app_main(void)
+static void lcd_benchmark(void)
 {
-    // 暂时关背光，避免初始化时看到随机图案。
-    ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_46));
-    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 1));
-    ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT));
-    lcd_init();
-
     const uint16_t colors[] = {0xF800, 0x07E0, 0x001F, 0xFFFF};
     const char *names[] = {"RED", "GREEN", "BLUE", "WHITE"};
     while (true) {
@@ -111,5 +108,140 @@ void app_main(void)
                      names[i], (unsigned)colors[i], full_us, rect_us);
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
+    }
+}
+
+enum { BAR_COUNT = 12, BAR_WIDTH = 14, BASE_Y = 220, FRAME_MS = 40 };
+
+// 两个波叠加生成模拟高度，范围为 12～204 像素。暂时没有采集声音。
+static int demo_height(int i, int frame)
+{
+    float t = frame * (2.0f * 3.1415926f / 200.0f);
+    return 108 + (int)(60.0f * sinf(5 * t - 0.7f * i)
+                     + 36.0f * sinf(9 * t + 1.9f * i));
+}
+
+// 屏幕的 y 坐标向下增大。柱底固定，柱顶的 y 坐标为 BASE_Y - 高度。
+static void update_bar(int i, int old_h, int new_h)
+{
+    static const uint16_t colors[BAR_COUNT] = {
+        0x1796, 0x0F7B, 0x169F, 0x2D3F, 0x63DF, 0x92FF,
+        0xBABE, 0xE299, 0xFAD0, 0xFBAA, 0xFD06, 0xFECB
+    };
+    int x = 14 + i * 18;  // 左右各留 14 像素，柱间距 4 像素
+
+    if (new_h > old_h) {
+        lcd_fill_rect(x, BASE_Y - new_h, BAR_WIDTH, new_h - old_h, colors[i]);
+    } else if (new_h < old_h) {
+        lcd_fill_rect(x, BASE_Y - old_h, BAR_WIDTH, old_h - new_h, 0x0000);
+    }
+    // 高度相同时不发送数据，也避免绘制高度为 0 的矩形。
+}
+
+enum { MIC_RATE = 32000, MIC_BLOCK = 320 };  // 每秒 32000 个采样点，每块 10 ms
+
+static i2s_chan_handle_t mic_init(void)
+{
+    // ESP32-S3 提供时钟。只需要接收通道 RX，不需要发送通道 TX。
+    i2s_chan_handle_t rx;
+    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    channel.dma_frame_num = MIC_BLOCK;
+    ESP_ERROR_CHECK(i2s_new_channel(&channel, NULL, &rx));
+
+    // 每帧有左右两个 32 位时隙。板上 ICS-43434 的 LR 接地，只取左声道。
+    i2s_std_config_t config = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MIC_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = GPIO_NUM_21,  // 位时钟 SCK
+            .ws = GPIO_NUM_47,    // 声道选择 WS
+            .dout = I2S_GPIO_UNUSED,
+            .din = GPIO_NUM_48,   // 麦克风数据 SD
+        },
+    };
+    config.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx, &config));
+    ESP_ERROR_CHECK(i2s_channel_enable(rx));
+    return rx;
+}
+
+static void mic_test(void)
+{
+    i2s_chan_handle_t rx = mic_init();
+    static int32_t raw[MIC_BLOCK];
+    ESP_LOGI("MIC", "I2S RX  %d Hz  left  BCLK=21 WS=47 DIN=48", MIC_RATE);
+
+    while (true) {
+        int32_t min_sample = INT32_MAX;
+        int32_t max_sample = INT32_MIN;
+        // 连续读取 20 块，共 200 ms。等待数据时任务会阻塞，无需另外延时。
+        for (int block = 0; block < 20; ++block) {
+            size_t bytes_read = 0;
+            esp_err_t err = i2s_channel_read(rx, raw, sizeof(raw), &bytes_read, 1000);
+            if (err != ESP_OK || bytes_read != sizeof(raw)) {
+                ESP_LOGE("MIC", "read=%s  bytes=%zu/%zu",
+                         esp_err_to_name(err), bytes_read, sizeof(raw));
+                ESP_ERROR_CHECK(i2s_channel_disable(rx));
+                ESP_ERROR_CHECK(i2s_del_channel(rx));
+                return;
+            }
+            for (int i = 0; i < MIC_BLOCK; ++i) {
+                // 有效数据在高 24 位。保留符号，丢掉低 8 位。
+                int32_t sample = raw[i] >> 8;
+                if (sample < min_sample) min_sample = sample;
+                if (sample > max_sample) max_sample = sample;
+            }
+        }
+        ESP_LOGI("MIC", "min=%" PRId32 "  max=%" PRId32 "  p2p=%" PRId32,
+                 min_sample, max_sample, max_sample - min_sample);
+    }
+}
+
+void app_main(void)
+{
+    // 暂时关背光，避免初始化时看到随机图案。
+    ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_46));
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 1));
+    ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT));
+    // 选择实验。MIC_TEST 只看串口，SPECTRUM_DEMO 看模拟动画，LCD_BENCHMARK 测速。
+    enum { MIC_TEST, SPECTRUM_DEMO, LCD_BENCHMARK };
+    const int experiment = MIC_TEST;
+    if (experiment == MIC_TEST) {
+        mic_test();
+        return;
+    }
+
+    lcd_init();
+    if (experiment == LCD_BENCHMARK) {
+        lcd_benchmark();
+        return;
+    }
+
+    lcd_fill_rect(0, 0, WIDTH, HEIGHT, 0x0000);  // 只在启动时清屏
+    ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 0));
+
+    int old_height[BAR_COUNT] = {0};
+    int frame = 0;
+    TickType_t last_wake = xTaskGetTickCount();
+    while (true) {
+        int64_t start_us = esp_timer_get_time();
+        int changed_pixels = 0;
+        for (int i = 0; i < BAR_COUNT; ++i) {
+            int new_h = demo_height(i, frame);
+            update_bar(i, old_height[i], new_h);
+            changed_pixels += BAR_WIDTH * abs(new_h - old_height[i]);
+            old_height[i] = new_h;
+        }
+
+        // 每 25 帧打印一次，统计当前这一帧，计时不含日志和等待。
+        if (frame % 25 == 0) {
+            int64_t update_us = esp_timer_get_time() - start_us;
+            ESP_LOGI("SPECTRUM", "demo  pixels=%d  update=%" PRId64 " us",
+                     changed_pixels, update_us);
+        }
+        frame = (frame + 1) % 200;
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(FRAME_MS));
     }
 }
