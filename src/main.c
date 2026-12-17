@@ -167,8 +167,43 @@ static i2s_chan_handle_t mic_init(void)
     return rx;
 }
 
-static void mic_test(void)
+enum { METER_LEVELS = 20, NOISE_P2P = 40000, FULL_P2P = 1500000 };
+
+// 根据宿舍实测的峰峰值估算相对音量。开平方让较小的说话声也有明显高度。
+static int volume_level(int32_t p2p)
 {
+    if (p2p <= NOISE_P2P) return 0;
+    if (p2p >= FULL_P2P) return METER_LEVELS;
+
+    float ratio = (float)(p2p - NOISE_P2P) / (FULL_P2P - NOISE_P2P);
+    return (int)(sqrtf(ratio) * METER_LEVELS);
+}
+
+// 第 0 格在最下方，亮起时从青绿过渡到黄、红，熄灭时保留暗色底格。
+static void draw_meter_segment(int i, bool on)
+{
+    static const uint16_t colors[METER_LEVELS] = {
+        0x05D6, 0x0636, 0x0694, 0x06D2, 0x0F0F,
+        0x274E, 0x476C, 0x6F8A, 0x97A8, 0xB7A6,
+        0xDF86, 0xF766, 0xFEE6, 0xFE26, 0xFD45,
+        0xFC84, 0xFBA5, 0xFAE6, 0xFA28, 0xF98B
+    };
+    int y = BASE_Y - 9 - i * 10;
+    lcd_fill_rect((WIDTH - 80) / 2, y, 80, 8, on ? colors[i] : 0x10C4);
+}
+
+static void mic_test(bool show_bar)
+{
+    if (show_bar) {
+        for (int i = 0; i < METER_LEVELS; ++i) {
+            draw_meter_segment(i, false);
+        }
+    }
+
+    int level = 0;
+    int frames = 0;
+    int32_t peak = 0;
+    const int blocks = show_bar ? 4 : 20;  // 音量柱每 40 ms 更新，原串口实验每 200 ms 统计
     i2s_chan_handle_t rx = mic_init();
     static int32_t raw[MIC_BLOCK];
     ESP_LOGI("MIC", "I2S RX  %d Hz  left  BCLK=21 WS=47 DIN=48", MIC_RATE);
@@ -176,8 +211,8 @@ static void mic_test(void)
     while (true) {
         int32_t min_sample = INT32_MAX;
         int32_t max_sample = INT32_MIN;
-        // 连续读取 20 块，共 200 ms。等待数据时任务会阻塞，无需另外延时。
-        for (int block = 0; block < 20; ++block) {
+        // 等待数据时任务会阻塞，无需另外延时。
+        for (int block = 0; block < blocks; ++block) {
             size_t bytes_read = 0;
             esp_err_t err = i2s_channel_read(rx, raw, sizeof(raw), &bytes_read, 1000);
             if (err != ESP_OK || bytes_read != sizeof(raw)) {
@@ -194,8 +229,33 @@ static void mic_test(void)
                 if (sample > max_sample) max_sample = sample;
             }
         }
-        ESP_LOGI("MIC", "min=%" PRId32 "  max=%" PRId32 "  p2p=%" PRId32,
-                 min_sample, max_sample, max_sample - min_sample);
+        int32_t p2p = max_sample - min_sample;
+        if (!show_bar) {
+            ESP_LOGI("MIC", "min=%" PRId32 "  max=%" PRId32 "  p2p=%" PRId32,
+                     min_sample, max_sample, p2p);
+            continue;
+        }
+
+        // 上升时直接补齐，下降时每帧只熄灭一格，方便看清拍手等短促声音。
+        int target = volume_level(p2p);
+        while (level < target) {
+            draw_meter_segment(level, true);
+            ++level;
+        }
+        if (level > target) {
+            --level;
+            draw_meter_segment(level, false);
+        }
+
+        // 每 5 帧打印一次，保留这 200 ms 内最大的单帧峰峰值。
+        if (p2p > peak) peak = p2p;
+        ++frames;
+        if (frames == 5) {
+            ESP_LOGI("MIC_BAR", "p2p_max=%" PRId32 "  level_now=%d/%d",
+                     peak, level, METER_LEVELS);
+            peak = 0;
+            frames = 0;
+        }
     }
 }
 
@@ -205,11 +265,11 @@ void app_main(void)
     ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_46));
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 1));
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT));
-    // 选择实验。MIC_TEST 只看串口，SPECTRUM_DEMO 看模拟动画，LCD_BENCHMARK 测速。
-    enum { MIC_TEST, SPECTRUM_DEMO, LCD_BENCHMARK };
-    const int experiment = MIC_TEST;
+    // MIC_BAR 看真实音量，MIC_TEST 只看串口，SPECTRUM_DEMO 看模拟动画，LCD_BENCHMARK 测速。
+    enum { MIC_TEST, MIC_BAR, SPECTRUM_DEMO, LCD_BENCHMARK };
+    const int experiment = MIC_BAR;
     if (experiment == MIC_TEST) {
-        mic_test();
+        mic_test(false);
         return;
     }
 
@@ -221,6 +281,11 @@ void app_main(void)
 
     lcd_fill_rect(0, 0, WIDTH, HEIGHT, 0x0000);  // 只在启动时清屏
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 0));
+
+    if (experiment == MIC_BAR) {
+        mic_test(true);
+        return;
+    }
 
     int old_height[BAR_COUNT] = {0};
     int frame = 0;
