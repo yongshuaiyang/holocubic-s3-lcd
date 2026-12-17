@@ -1,0 +1,4 @@
+.pio/
+.vscode/
+sdkconfig.holocubic-s3
+sdkconfig.holocubic-s3.old
