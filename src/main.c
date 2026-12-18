@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "spectrum.h"
 
 enum { WIDTH = 240, HEIGHT = 240, ROWS = 40 };
 static esp_lcd_panel_io_handle_t io;
@@ -111,7 +112,7 @@ static void lcd_benchmark(void)
     }
 }
 
-enum { BAR_COUNT = 12, BAR_WIDTH = 14, BASE_Y = 220, FRAME_MS = 40 };
+enum { BAR_COUNT = SPECTRUM_BANDS, BAR_WIDTH = 14, BASE_Y = 220, FRAME_MS = 40 };
 
 // 两个波叠加生成模拟高度，范围为 12～204 像素。暂时没有采集声音。
 static int demo_height(int i, int frame)
@@ -192,6 +193,19 @@ static void draw_meter_segment(int i, bool on)
     lcd_fill_rect((WIDTH - 80) / 2, y, 80, 8, on ? colors[i] : 0x10C4);
 }
 
+// I2S 驱动按需拼接 DMA 数据块，填满本次要求的字节数。
+static bool mic_read(i2s_chan_handle_t rx, int32_t *raw, size_t bytes)
+{
+    size_t bytes_read = 0;
+    esp_err_t err = i2s_channel_read(rx, raw, bytes, &bytes_read, 1000);
+    if (err == ESP_OK && bytes_read == bytes) return true;
+
+    ESP_LOGE("MIC", "read=%s  bytes=%zu/%zu", esp_err_to_name(err), bytes_read, bytes);
+    ESP_ERROR_CHECK(i2s_channel_disable(rx));
+    ESP_ERROR_CHECK(i2s_del_channel(rx));
+    return false;
+}
+
 static void mic_test(bool show_bar)
 {
     if (show_bar) {
@@ -213,15 +227,7 @@ static void mic_test(bool show_bar)
         int32_t max_sample = INT32_MIN;
         // 等待数据时任务会阻塞，无需另外延时。
         for (int block = 0; block < blocks; ++block) {
-            size_t bytes_read = 0;
-            esp_err_t err = i2s_channel_read(rx, raw, sizeof(raw), &bytes_read, 1000);
-            if (err != ESP_OK || bytes_read != sizeof(raw)) {
-                ESP_LOGE("MIC", "read=%s  bytes=%zu/%zu",
-                         esp_err_to_name(err), bytes_read, sizeof(raw));
-                ESP_ERROR_CHECK(i2s_channel_disable(rx));
-                ESP_ERROR_CHECK(i2s_del_channel(rx));
-                return;
-            }
+            if (!mic_read(rx, raw, sizeof(raw))) return;
             for (int i = 0; i < MIC_BLOCK; ++i) {
                 // 有效数据在高 24 位。保留符号，丢掉低 8 位。
                 int32_t sample = raw[i] >> 8;
@@ -259,15 +265,64 @@ static void mic_test(bool show_bar)
     }
 }
 
+// 真实频谱模式。每帧 1024 个采样点，对应 32 ms，不额外延时。
+static void mic_spectrum(void)
+{
+    static int32_t raw[FFT_SIZE];
+    float bands[BAR_COUNT];
+    int old_height[BAR_COUNT] = {0};
+    int frames = 0;
+    const float floor_amp = 2000.0f;  // 每个频段的幅度门限，和音量柱的峰峰值不同
+
+    spectrum_init();
+    i2s_chan_handle_t rx = mic_init();
+    ESP_LOGI("FFT", "rate=%d Hz  N=%d  bars=%d", MIC_RATE, FFT_SIZE, BAR_COUNT);
+    while (mic_read(rx, raw, sizeof(raw))) {
+        int64_t start = esp_timer_get_time();
+        int k = spectrum_analyze(raw, bands);
+        int64_t analyzed = esp_timer_get_time();
+
+        int strongest = 0;
+        for (int i = 0; i < BAR_COUNT; ++i) {
+            if (bands[i] > bands[strongest]) strongest = i;
+
+            // 幅度每放大 10 倍，多亮 100 像素。安静时保留 3 像素的彩色底线。
+            int h = 3;
+            if (bands[i] > floor_amp) {
+                h += (int)(100.0f * log10f(bands[i] / floor_amp));
+                if (h > 203) h = 203;
+            }
+            // 变响时立刻升高，回落时每帧最多下降 14 像素。
+            if (h < old_height[i] - 14) h = old_height[i] - 14;
+            update_bar(i, old_height[i], h);
+            old_height[i] = h;
+        }
+
+        if (++frames == 8) {
+            int64_t drawn = esp_timer_get_time();
+            int freq = (k * MIC_RATE + FFT_SIZE / 2) / FFT_SIZE;
+            int amp = (int)bands[strongest];
+            if (bands[strongest] > floor_amp) {
+                ESP_LOGI("FFT", "peak=%d Hz  bin=%d  bar=%d  amp=%d  fft=%" PRId64
+                         " us  lcd=%" PRId64 " us",
+                         freq, k, strongest + 1, amp, analyzed - start, drawn - analyzed);
+            } else {
+                ESP_LOGI("FFT", "quiet  amp=%d", amp);
+            }
+            frames = 0;
+        }
+    }
+}
+
 void app_main(void)
 {
     // 暂时关背光，避免初始化时看到随机图案。
     ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_46));
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 1));
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_46, GPIO_MODE_OUTPUT));
-    // MIC_BAR 看真实音量，MIC_TEST 只看串口，SPECTRUM_DEMO 看模拟动画，LCD_BENCHMARK 测速。
-    enum { MIC_TEST, MIC_BAR, SPECTRUM_DEMO, LCD_BENCHMARK };
-    const int experiment = MIC_BAR;
+    // MIC_SPECTRUM 看真实频谱，MIC_BAR 看音量，MIC_TEST 只看串口，SPECTRUM_DEMO 看模拟动画，LCD_BENCHMARK 测速。
+    enum { MIC_TEST, MIC_BAR, MIC_SPECTRUM, SPECTRUM_DEMO, LCD_BENCHMARK };
+    const int experiment = MIC_SPECTRUM;
     if (experiment == MIC_TEST) {
         mic_test(false);
         return;
@@ -281,6 +336,11 @@ void app_main(void)
 
     lcd_fill_rect(0, 0, WIDTH, HEIGHT, 0x0000);  // 只在启动时清屏
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_46, 0));
+
+    if (experiment == MIC_SPECTRUM) {
+        mic_spectrum();
+        return;
+    }
 
     if (experiment == MIC_BAR) {
         mic_test(true);
